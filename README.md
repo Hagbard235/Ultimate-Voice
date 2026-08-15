@@ -10,7 +10,7 @@ Dieses Modul verbindet IP-Symcon mit dem **Ultimate Voice Service** und übernim
 
 - IP-Symcon ab Version 6.0
 - Einen aktiven **Ultimate Voice Account** (Service-URL + API-Key)
-- EchoRemote-Modul (für Echo/Alexa-Ausgabe) oder anderen Media Player
+- EchoRemote-Modul für Echo/Alexa oder HA-to-IPS Bridge für Google Cast
 
 ---
 
@@ -42,8 +42,10 @@ Ordner `UltimateVoiceDevice` in das IP-Symcon Modulverzeichnis kopieren und Modu
 | Server URL | URL deines Ultimate Voice Servers |
 | API Key | Dein persönlicher API-Key (aus dem Ultimate Voice Dashboard) |
 | Charakter ID | z.B. `butler_de` — aus deinem Account |
+| Ausgabetyp | EchoRemote oder Google Cast über HA-to-IPS Bridge |
 | EchoRemote Instanz | Dein Echo-Gerät in IP-Symcon |
-| FTP-Einstellungen | Für die Bereitstellung der Audio-Datei an Alexa |
+| Google Cast Ziele 1–4 | Bis zu vier HA-to-IPS-Geräteinstanzen |
+| Lokale IPS-Basis-URL | Vom Cast-Gerät erreichbare URL, z.B. `http://192.168.1.10:3777` |
 
 ---
 
@@ -88,6 +90,14 @@ Das Modul speichert Audio-Dateien **lokal** auf deinem IP-Symcon-Server zwischen
 - **Sparsam:** Der Ultimate Voice Server wird nur beim ersten Abruf oder bei Updates kontaktiert
 
 Die gesamte KI-Verarbeitung (Texterzeugung + Sprachsynthese) findet ausschließlich auf dem Ultimate Voice Server statt — das Modul enthält keine API-Keys für OpenAI oder ElevenLabs.
+
+### Google Cast
+
+Im Modus `Google Cast (HA-to-IPS Bridge)` speichert `userdir` die MP3 wie bisher
+unter `/user/` und übergibt die LAN-URL mit `HAIPSD_PlayMedia()` an alle ausgewählten
+Google-Geräte. Dadurch benötigt der Chromecast weder API-Key noch Zugriff auf IPS
+Connect. Die Basis-URL darf nicht `localhost` enthalten, weil das Cast-Gerät die
+Datei selbst abruft.
 
 ---
 
