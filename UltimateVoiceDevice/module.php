@@ -21,6 +21,7 @@
 class UltimateVoiceDevice extends IPSModule
 {
     private const INDEX_FILENAME = 'uv_index.json';
+    private const HAIPS_DEVICE_MODULE_ID = '{A8687721-A133-46E5-996A-58155C44809A}';
 
     public function Create(): void
     {
@@ -30,7 +31,13 @@ class UltimateVoiceDevice extends IPSModule
         $this->RegisterPropertyString('APIKey',        '');
         $this->RegisterPropertyString('CharacterID',   'butler_de');
         $this->RegisterPropertyString('DeliveryMode',  'userdir');
+        $this->RegisterPropertyString('OutputType',    'echo');
         $this->RegisterPropertyInteger('EchoRemoteID', 0);
+        $this->RegisterPropertyInteger('CastDeviceID1', 0);
+        $this->RegisterPropertyInteger('CastDeviceID2', 0);
+        $this->RegisterPropertyInteger('CastDeviceID3', 0);
+        $this->RegisterPropertyInteger('CastDeviceID4', 0);
+        $this->RegisterPropertyString('CastBaseURL', '');
 
         $this->RegisterVariableString('LastSpokenText', 'Letzter Text', '', 0);
         $this->RegisterVariableString('LastAudioURL',   'Letzte Audio-URL', '', 0);
@@ -41,14 +48,21 @@ class UltimateVoiceDevice extends IPSModule
         parent::ApplyChanges();
 
         $serverURL   = $this->ReadPropertyString('ServerURL');
+        $apiKey      = $this->ReadPropertyString('APIKey');
         $characterId = $this->ReadPropertyString('CharacterID');
         $mode        = $this->ReadPropertyString('DeliveryMode');
+        $outputType  = $this->ReadPropertyString('OutputType');
         $echoId      = $this->ReadPropertyInteger('EchoRemoteID');
 
-        $this->SendDebug('ApplyChanges', "ServerURL=$serverURL | CharacterID=$characterId | DeliveryMode=$mode | EchoRemoteID=$echoId", 0);
+        $this->SendDebug('ApplyChanges', "ServerURL=$serverURL | CharacterID=$characterId | DeliveryMode=$mode | OutputType=$outputType | EchoRemoteID=$echoId | CastTargets=" . count($this->GetCastDeviceIDs()), 0);
 
         if (empty($serverURL)) {
             $this->LogMessage('UV: Server URL ist nicht konfiguriert.', KL_ERROR);
+            $this->SetStatus(104);
+            return;
+        }
+        if (empty($apiKey)) {
+            $this->LogMessage('UV: API Key ist nicht konfiguriert.', KL_WARNING);
             $this->SetStatus(104);
             return;
         }
@@ -181,15 +195,59 @@ class UltimateVoiceDevice extends IPSModule
                 ],
                 [
                     'type'     => 'ExpansionPanel',
-                    'caption'  => 'Ausgabe (Echo / Alexa)',
+                    'caption'  => 'Ausgabe (Echo / Google Cast)',
                     'expanded' => true,
                     'items'    => [
+                        [
+                            'name'    => 'OutputType',
+                            'type'    => 'Select',
+                            'caption' => 'Ausgabetyp',
+                            'width'   => '350px',
+                            'options' => [
+                                ['caption' => 'Echo / Alexa (EchoRemote)', 'value' => 'echo'],
+                                ['caption' => 'Google Cast (HA-to-IPS Bridge)', 'value' => 'cast'],
+                            ],
+                        ],
                         [
                             'name'     => 'EchoRemoteID',
                             'type'     => 'SelectInstance',
                             'caption'  => 'EchoRemote Instanz',
                             'width'    => '400px',
-                            'moduleID' => '{496AB8B5-396A-40E4-AF41-32F4AA6F5404}',
+                            'validModules' => ['{496AB8B5-396A-40E4-AF41-32F4AA6F5404}'],
+                        ],
+                        [
+                            'name'         => 'CastDeviceID1',
+                            'type'         => 'SelectInstance',
+                            'caption'      => 'Google Cast Ziel 1',
+                            'width'        => '400px',
+                            'validModules' => [self::HAIPS_DEVICE_MODULE_ID],
+                        ],
+                        [
+                            'name'         => 'CastDeviceID2',
+                            'type'         => 'SelectInstance',
+                            'caption'      => 'Google Cast Ziel 2',
+                            'width'        => '400px',
+                            'validModules' => [self::HAIPS_DEVICE_MODULE_ID],
+                        ],
+                        [
+                            'name'         => 'CastDeviceID3',
+                            'type'         => 'SelectInstance',
+                            'caption'      => 'Google Cast Ziel 3 (optional)',
+                            'width'        => '400px',
+                            'validModules' => [self::HAIPS_DEVICE_MODULE_ID],
+                        ],
+                        [
+                            'name'         => 'CastDeviceID4',
+                            'type'         => 'SelectInstance',
+                            'caption'      => 'Google Cast Ziel 4 (optional)',
+                            'width'        => '400px',
+                            'validModules' => [self::HAIPS_DEVICE_MODULE_ID],
+                        ],
+                        [
+                            'name'    => 'CastBaseURL',
+                            'type'    => 'ValidationTextBox',
+                            'caption' => 'Lokale IPS-Basis-URL für Cast',
+                            'width'   => '400px',
                         ],
                         [
                             'name'    => 'DeliveryMode',
@@ -206,6 +264,11 @@ class UltimateVoiceDevice extends IPSModule
                         [
                             'type'    => 'Label',
                             'caption' => 'UserDir: MP3 im /user/-Verzeichnis, Alexa holt via IPMagic-URL.',
+                            'italic'  => true,
+                        ],
+                        [
+                            'type'    => 'Label',
+                            'caption' => 'Google Cast: lokale URL wie http://192.168.1.10:3777 verwenden; kein localhost.',
                             'italic'  => true,
                         ],
                         [
@@ -513,6 +576,8 @@ class UltimateVoiceDevice extends IPSModule
         $eventType = $EventType;
         $mode      = $this->ReadPropertyString('DeliveryMode');
         $serverURL = $this->ReadPropertyString('ServerURL');
+        $apiKey    = $this->ReadPropertyString('APIKey');
+        $outputType = $this->ReadPropertyString('OutputType');
         $echoId    = $this->ReadPropertyInteger('EchoRemoteID');
 
         $this->SendDebug('TestSpeak', "event=$eventType | mode=$mode | server=$serverURL | echo=$echoId", 0);
@@ -520,9 +585,17 @@ class UltimateVoiceDevice extends IPSModule
         $warnings = [];
         if (empty($eventType))  $warnings[] = 'Kein Event-Typ ausgewählt';
         if (empty($serverURL))  $warnings[] = 'Server URL fehlt';
-        if ($echoId <= 0)       $warnings[] = 'EchoRemote Instanz nicht gesetzt';
-        if (($mode === 'webhook' || $mode === 'userdir') && empty($this->GetConnectURL())) {
-            $warnings[] = 'IPS Connect URL ist leer';
+        if (empty($apiKey))     $warnings[] = 'API Key fehlt';
+        if ($outputType === 'cast') {
+            if ($this->GetCastDeviceIDs() === []) $warnings[] = 'Kein Google-Cast-Ziel gesetzt';
+            if (($mode === 'webhook' || $mode === 'userdir') && empty($this->GetCastBaseURL())) {
+                $warnings[] = 'Lokale IPS-Basis-URL für Cast fehlt oder ist ungültig';
+            }
+        } else {
+            if ($echoId <= 0) $warnings[] = 'EchoRemote Instanz nicht gesetzt';
+            if (($mode === 'webhook' || $mode === 'userdir') && empty($this->GetConnectURL())) {
+                $warnings[] = 'IPS Connect URL ist leer';
+            }
         }
 
         if (!empty($warnings)) {
@@ -536,7 +609,7 @@ class UltimateVoiceDevice extends IPSModule
         if ($ok) {
             return "✅ Erfolg!\n\nText: " . $this->GetValue('LastSpokenText')
                  . "\nURL: " . $this->GetValue('LastAudioURL')
-                 . "\n\nBitte Echo-Gerät beobachten.";
+                 . "\n\nBitte Ausgabegerät beobachten.";
         }
         return "❌ Fehlgeschlagen\n→ IPS Log-Ansicht\n→ Rechtsklick Instanz → Debug";
     }
@@ -588,6 +661,15 @@ class UltimateVoiceDevice extends IPSModule
 
     private function AnnounceViaUserDir(string $fileId, $echoIDs = null): bool
     {
+        if ($this->IsCastOutput()) {
+            $baseURL = $this->GetCastBaseURL();
+            if ($baseURL === '') {
+                $this->LogMessage('UV: Lokale IPS-Basis-URL für Cast fehlt oder ist ungültig.', KL_ERROR);
+                return false;
+            }
+            $audioURL = $baseURL . '/user/uv_' . rawurlencode($fileId) . '.mp3';
+            return $this->SendAudioToCast($audioURL);
+        }
         $connectURL = $this->GetConnectURL();
         if (empty($connectURL)) {
             $this->SendDebug('Announce', 'FEHLER: Connect URL leer', 0);
@@ -610,6 +692,17 @@ class UltimateVoiceDevice extends IPSModule
 
     private function AnnounceViaWebhook(string $fileId, $echoIDs = null): bool
     {
+        if ($this->IsCastOutput()) {
+            $baseURL = $this->GetCastBaseURL();
+            if ($baseURL === '') {
+                $this->LogMessage('UV: Lokale IPS-Basis-URL für Cast fehlt oder ist ungültig.', KL_ERROR);
+                return false;
+            }
+            $characterId = rawurlencode($this->ReadPropertyString('CharacterID'));
+            $audioURL = $baseURL . '/hook/uv_' . $this->InstanceID
+                . '?id=' . rawurlencode($fileId) . '&char=' . $characterId;
+            return $this->SendAudioToCast($audioURL);
+        }
         if (!IPS_ModuleExists('{9486D575-EE8C-40D7-9051-7E30E223C581}')) {
             $this->SendDebug('Announce', 'FEHLER: Connect Control Modul nicht gefunden', 0);
             $this->LogMessage('UV: Connect Control nicht verfügbar.', KL_ERROR);
@@ -634,7 +727,78 @@ class UltimateVoiceDevice extends IPSModule
     private function AnnounceViaDirect(string $audioURL, $echoIDs = null): bool
     {
         $this->SendDebug('Announce', "Direkt-URL für Alexa: $audioURL", 0);
+        if ($this->IsCastOutput()) {
+            return $this->SendAudioToCast($audioURL);
+        }
         return $this->SendSSMLToEcho($audioURL, $echoIDs);
+    }
+
+    /** Send one HTTP(S) MP3 URL to all configured HA-to-IPS Cast devices. */
+    private function SendAudioToCast(string $audioURL): bool
+    {
+        if (!function_exists('HAIPSD_PlayMedia')) {
+            $this->LogMessage('UV: HA-to-IPS Bridge ist nicht installiert.', KL_ERROR);
+            return false;
+        }
+        $targets = $this->GetCastDeviceIDs();
+        if ($targets === []) {
+            $this->LogMessage('UV: Kein gültiges Google-Cast-Ziel konfiguriert.', KL_WARNING);
+            return false;
+        }
+        $success = true;
+        foreach ($targets as $targetID) {
+            try {
+                HAIPSD_PlayMedia($targetID, $audioURL, 'audio/mpeg', 'Ultimate Voice', false);
+                $this->LogMessage("UV: Cast-Ausgabe an Instanz $targetID: $audioURL", KL_MESSAGE);
+            } catch (\Throwable $error) {
+                $success = false;
+                $this->LogMessage(
+                    "UV: Cast-Ausgabe an Instanz $targetID fehlgeschlagen: " . $error->getMessage(),
+                    KL_ERROR
+                );
+            }
+        }
+        return $success;
+    }
+
+    /** Return unique, existing HA-to-IPS device instance IDs from the four target slots. */
+    private function GetCastDeviceIDs(): array
+    {
+        $ids = [];
+        foreach (['CastDeviceID1', 'CastDeviceID2', 'CastDeviceID3', 'CastDeviceID4'] as $property) {
+            $instanceID = $this->ReadPropertyInteger($property);
+            if ($instanceID <= 0 || !IPS_InstanceExists($instanceID)) {
+                continue;
+            }
+            $instance = IPS_GetInstance($instanceID);
+            if (($instance['ModuleInfo']['ModuleID'] ?? '') === self::HAIPS_DEVICE_MODULE_ID) {
+                $ids[] = $instanceID;
+            }
+        }
+        return array_values(array_unique($ids));
+    }
+
+    private function IsCastOutput(): bool
+    {
+        return $this->ReadPropertyString('OutputType') === 'cast';
+    }
+
+    /** Return the LAN-reachable IPS web-server URL without a trailing slash. */
+    private function GetCastBaseURL(): string
+    {
+        $url = rtrim(trim($this->ReadPropertyString('CastBaseURL')), '/');
+        if (filter_var($url, FILTER_VALIDATE_URL) === false) {
+            return '';
+        }
+        $parts = parse_url($url);
+        if (!is_array($parts)
+            || !in_array(strtolower((string) ($parts['scheme'] ?? '')), ['http', 'https'], true)
+            || empty($parts['host'])
+            || isset($parts['user'])
+            || isset($parts['pass'])) {
+            return '';
+        }
+        return $url;
     }
 
     /**
