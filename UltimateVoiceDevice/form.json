@@ -118,8 +118,42 @@
             ]
         },
         {
+            "type": "ExpansionPanel",
+            "caption": "Freie Ansage (nur Admin-Konten)",
+            "expanded": true,
+            "items": [
+                {
+                    "type": "ValidationTextBox",
+                    "name": "TestSayText",
+                    "caption": "Freier Text",
+                    "width": "600px",
+                    "value": ""
+                },
+                {
+                    "type": "Button",
+                    "caption": "Wörtlich sprechen",
+                    "onClick": "echo UVD_TestSay($id, (string)($TestSayText ?? ''), false);"
+                },
+                {
+                    "type": "Button",
+                    "caption": "Im Charakterstil sprechen (LLM)",
+                    "onClick": "echo UVD_TestSay($id, (string)($TestSayText ?? ''), true);"
+                },
+                {
+                    "type": "Label",
+                    "caption": "Wörtlich: der Text wird genau so gesprochen. Audio-Tags wie [cheerfully] dürfen darin stehen.",
+                    "italic": true
+                },
+                {
+                    "type": "Label",
+                    "caption": "Charakterstil: das LLM formuliert den Text erst im Stil des Charakters um.",
+                    "italic": true
+                }
+            ]
+        },
+        {
             "type": "Label",
-            "caption": "Direkte Nutzung in IPS-Skripten: UVD_Speak($id, 'doorbell');  oder mit Raum: UVD_Speak($id, 'motion_detected', 'Garage');",
+            "caption": "Direkte Nutzung in IPS-Skripten: UVD_Speak($id, 'doorbell');  mit Raum: UVD_Speak($id, 'motion_detected', 'Garage');  freier Text: UVD_Say($id, 'Das Essen ist fertig!');",
             "italic": true,
             "bold": false
         }

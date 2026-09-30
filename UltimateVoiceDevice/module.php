@@ -22,6 +22,10 @@ class UltimateVoiceDevice extends IPSModule
 {
     private const INDEX_FILENAME = 'uv_index.json';
 
+    // Freitext-Ansagen: Index der lokal abgelegten MP3s + wie lange sie liegen bleiben
+    private const SAY_INDEX_FILENAME   = 'uv_say_index.json';
+    private const SAY_RETENTION_SECONDS = 600;
+
     public function Create(): void
     {
         parent::Create();
@@ -259,8 +263,42 @@ class UltimateVoiceDevice extends IPSModule
                     ],
                 ],
                 [
+                    'type'     => 'ExpansionPanel',
+                    'caption'  => 'Freie Ansage (nur Admin-Konten)',
+                    'expanded' => true,
+                    'items'    => [
+                        [
+                            'type'    => 'ValidationTextBox',
+                            'name'    => 'TestSayText',
+                            'caption' => 'Freier Text',
+                            'width'   => '600px',
+                            'value'   => '',
+                        ],
+                        [
+                            'type'    => 'Button',
+                            'caption' => 'Wörtlich sprechen',
+                            'onClick' => 'echo UVD_TestSay($id, (string)($TestSayText ?? \'\'), false);',
+                        ],
+                        [
+                            'type'    => 'Button',
+                            'caption' => 'Im Charakterstil sprechen (LLM)',
+                            'onClick' => 'echo UVD_TestSay($id, (string)($TestSayText ?? \'\'), true);',
+                        ],
+                        [
+                            'type'    => 'Label',
+                            'caption' => 'Wörtlich: der Text wird genau so gesprochen. Audio-Tags wie [cheerfully] dürfen darin stehen.',
+                            'italic'  => true,
+                        ],
+                        [
+                            'type'    => 'Label',
+                            'caption' => 'Charakterstil: das LLM formuliert den Text erst im Stil des Charakters um.',
+                            'italic'  => true,
+                        ],
+                    ],
+                ],
+                [
                     'type'    => 'Label',
-                    'caption' => 'Direkte Nutzung in IPS-Skripten: UVD_Speak($id, \'doorbell\');  oder mit Raum: UVD_Speak($id, \'motion_detected\', \'Garage\');',
+                    'caption' => 'Direkte Nutzung in IPS-Skripten: UVD_Speak($id, \'doorbell\');  mit Raum: UVD_Speak($id, \'motion_detected\', \'Garage\');  freier Text: UVD_Say($id, \'Das Essen ist fertig!\');',
                     'italic'  => true,
                 ],
             ],
@@ -378,6 +416,107 @@ class UltimateVoiceDevice extends IPSModule
     }
 
     /**
+     * Spricht einen FREIEN TEXT in der Stimme des konfigurierten Charakters.
+     * Der Text wird wörtlich gesprochen — ElevenLabs-Audio-Tags wie [cheerfully]
+     * dürfen darin stehen.
+     *
+     * Aufruf: UVD_Say($instanzId, 'Die Handwerker kommen morgen um halb acht.');
+     *
+     * Für eigene Echo-Auswahl → UVD_SayMulti($id, 'Text', [34274, 45302]);
+     * Nur für Admin-Konten — der Server lehnt Kunden-API-Keys mit HTTP 403 ab.
+     */
+    public function Say(string $Text): bool
+    {
+        return $this->SayInternal($Text, true, null);
+    }
+
+    /**
+     * Wie Say(), aber das LLM formuliert den Text zuerst im Stil des Charakters um.
+     * Der tatsächlich gesprochene Wortlaut landet in der Variable "Letzter Text".
+     *
+     * Aufruf: UVD_SayStyled($instanzId, 'Die Handwerker kommen morgen um halb acht.');
+     */
+    public function SayStyled(string $Text): bool
+    {
+        return $this->SayInternal($Text, false, null);
+    }
+
+    /**
+     * Wie Say(), aber gleichzeitig auf mehreren Echo-Geräten.
+     * Aufruf: UVD_SayMulti($id, 'Das Essen ist fertig!', [34274, 45302]);
+     */
+    public function SayMulti(string $Text, $EchoIDs): bool
+    {
+        if (!is_array($EchoIDs)) {
+            $EchoIDs = $EchoIDs ? [(int)$EchoIDs] : [];
+        }
+        return $this->SayInternal($Text, true, $EchoIDs);
+    }
+
+    /**
+     * Wie SayStyled(), aber gleichzeitig auf mehreren Echo-Geräten.
+     * Aufruf: UVD_SayStyledMulti($id, 'Das Essen ist fertig!', [34274, 45302]);
+     */
+    public function SayStyledMulti(string $Text, $EchoIDs): bool
+    {
+        if (!is_array($EchoIDs)) {
+            $EchoIDs = $EchoIDs ? [(int)$EchoIDs] : [];
+        }
+        return $this->SayInternal($Text, false, $EchoIDs);
+    }
+
+    /**
+     * Zentrale Implementierung für alle Say-Varianten (freier Text).
+     *
+     * Anders als bei Speak() gibt es hier keinen Cache-Treffer: jeder Text wird
+     * neu synthetisiert und trägt eine neue file_id. Aufgeräumt wird deshalb
+     * VOR dem Aufruf (PruneSayFiles) — nach dem Aufruf wäre zu früh, weil Alexa
+     * die MP3 erst danach abholt.
+     */
+    private function SayInternal(string $Text, bool $verbatim, $EchoIDs): bool
+    {
+        $serverURL   = rtrim($this->ReadPropertyString('ServerURL'), '/');
+        $apiKey      = $this->ReadPropertyString('APIKey');
+        $characterId = $this->ReadPropertyString('CharacterID');
+        $mode        = $this->ReadPropertyString('DeliveryMode');
+
+        $tag  = $verbatim ? 'Say' : 'SayStyled';
+        $text = trim($Text);
+
+        $echoLabel = is_array($EchoIDs) ? count($EchoIDs) . ' Geräte' : 'konfiguriert';
+        $this->SendDebug($tag, "Text=\"$text\" | CharacterID=$characterId | DeliveryMode=$mode | Echo=$echoLabel | wörtlich=" . ($verbatim ? 'ja' : 'nein'), 0);
+
+        if ($text === '') {
+            $this->SendDebug($tag, 'FEHLER: Text ist leer', 0);
+            $this->LogMessage('UV: Say() ohne Text aufgerufen.', KL_ERROR);
+            return false;
+        }
+        if (empty($serverURL)) {
+            $this->SendDebug($tag, 'FEHLER: Server URL nicht konfiguriert', 0);
+            $this->LogMessage('UV: Server URL nicht konfiguriert.', KL_ERROR);
+            return false;
+        }
+
+        $this->LogMessage("UV: {$tag}(\"$text\") — Modus=$mode, Charakter=$characterId", KL_MESSAGE);
+
+        // Alte Freitext-Dateien entfernen, bevor eine neue dazukommt
+        $this->PruneSayFiles();
+
+        $response = $this->RequestSay($serverURL, $apiKey, $characterId, $text, $verbatim);
+        if ($response === false) {
+            $this->SendDebug($tag, 'FEHLER: Kein Ergebnis vom Server', 0);
+            $this->LogMessage("UV: Freie Ansage fehlgeschlagen.", KL_ERROR);
+            return false;
+        }
+
+        $ok = $this->DeliverAudio($response, $mode, $apiKey, $tag, $EchoIDs);
+        if ($ok) {
+            $this->RememberSayFile($mode, $response['file_id']);
+        }
+        return $ok;
+    }
+
+    /**
      * Zentrale Implementierung für alle Speak-Varianten.
      *
      * Der Server wird bei JEDEM Aufruf kontaktiert — er wählt zufällig eine der
@@ -418,47 +557,7 @@ class UltimateVoiceDevice extends IPSModule
             return false;
         }
 
-        $this->SendDebug($tag, 'Antwort: ' . json_encode($response), 0);
-        $this->LogMessage("UV: Server OK — \"{$response['text']}\" | from_cache=" . ($response['from_cache'] ? 'ja' : 'nein'), KL_MESSAGE);
-
-        $this->SetValue('LastSpokenText', $response['text']);
-        $this->SetValue('LastAudioURL',   $response['audio_url']);
-
-        // --- direct-Modus: Audio-URL direkt an Alexa ---
-        if ($mode === 'direct') {
-            $this->SendDebug($tag, 'direct → ' . $response['audio_url'], 0);
-            return $this->AnnounceViaDirect($response['audio_url'], $EchoIDs);
-        }
-
-        // --- webhook / userdir: MP3 lokal cachen (nach file_id), dann abspielen ---
-        $fileId    = $response['file_id'];
-        $localFile = $this->GetLocalFilePath($mode, $fileId);
-
-        if (!file_exists($localFile)) {
-            // Datei noch nicht lokal vorhanden → herunterladen
-            $this->SendDebug($tag, "Download (neu): $fileId", 0);
-            $audioData = $this->DownloadAudio($response['audio_url'], $apiKey);
-            if ($audioData === false) {
-                $this->SendDebug($tag, 'FEHLER: Download fehlgeschlagen', 0);
-                $this->LogMessage('UV: Download der Audio-Datei fehlgeschlagen.', KL_ERROR);
-                return false;
-            }
-            $localDir = dirname($localFile);
-            if (!is_dir($localDir)) {
-                mkdir($localDir, 0755, true);
-            }
-            file_put_contents($localFile, $audioData);
-            $this->SendDebug($tag, "Gespeichert: $localFile (" . strlen($audioData) . ' Bytes)', 0);
-            $this->LogMessage("UV: Audio gespeichert — " . strlen($audioData) . " Bytes ($fileId)", KL_MESSAGE);
-        } else {
-            // Datei bereits vorhanden → kein Download nötig
-            $this->SendDebug($tag, "Lokaler Hit: $localFile (kein Download)", 0);
-        }
-
-        if ($mode === 'userdir') {
-            return $this->AnnounceViaUserDir($fileId, $EchoIDs);
-        }
-        return $this->AnnounceViaWebhook($fileId, $EchoIDs);
+        return $this->DeliverAudio($response, $mode, $apiKey, $tag, $EchoIDs);
     }
 
     public function GetWebhookStatus(): string
@@ -541,6 +640,44 @@ class UltimateVoiceDevice extends IPSModule
         return "❌ Fehlgeschlagen\n→ IPS Log-Ansicht\n→ Rechtsklick Instanz → Debug";
     }
 
+    /**
+     * Diagnose-Variante von Say() für den Konfigurations-Dialog.
+     * Prüft die Konfiguration zuerst und gibt eine lesbare Meldung zurück.
+     */
+    public function TestSay(string $Text = '', bool $Styled = false): string
+    {
+        $text      = trim($Text);
+        $mode      = $this->ReadPropertyString('DeliveryMode');
+        $serverURL = $this->ReadPropertyString('ServerURL');
+        $echoId    = $this->ReadPropertyInteger('EchoRemoteID');
+
+        $this->SendDebug('TestSay', "text=\"$text\" | styled=" . ($Styled ? 'ja' : 'nein') . " | mode=$mode | echo=$echoId", 0);
+
+        $warnings = [];
+        if ($text === '')      $warnings[] = 'Kein Text eingegeben';
+        if (empty($serverURL)) $warnings[] = 'Server URL fehlt';
+        if ($echoId <= 0)      $warnings[] = 'EchoRemote Instanz nicht gesetzt';
+        if (($mode === 'webhook' || $mode === 'userdir') && empty($this->GetConnectURL())) {
+            $warnings[] = 'IPS Connect URL ist leer';
+        }
+
+        if (!empty($warnings)) {
+            $msg = '⚠️ Konfigurationsprobleme:' . "\n" . implode("\n", array_map(fn($w) => "  • $w", $warnings));
+            $this->SendDebug('TestSay', $msg, 0);
+            return $msg;
+        }
+
+        $ok = $Styled ? $this->SayStyled($text) : $this->Say($text);
+
+        if ($ok) {
+            return "✅ Erfolg!\n\nGesprochen: " . $this->GetValue('LastSpokenText')
+                 . "\nURL: " . $this->GetValue('LastAudioURL')
+                 . "\n\nBitte Echo-Gerät beobachten.";
+        }
+        return "❌ Fehlgeschlagen\n→ IPS Log-Ansicht\n→ Rechtsklick Instanz → Debug"
+             . "\n\nHinweis: Freie Ansagen sind nur für Admin-Konten freigeschaltet.";
+    }
+
     // =========================================================================
     // Private helpers
     // =========================================================================
@@ -584,6 +721,199 @@ class UltimateVoiceDevice extends IPSModule
         ), 0);
 
         return $data;
+    }
+
+    /**
+     * Gemeinsame Auslieferung für Speak- und Say-Varianten.
+     *
+     * Erwartet eine Server-Antwort mit audio_url, file_id und text — sowohl
+     * GET /v1/characters/{id}/play/{event} als auch POST /v1/characters/{id}/say
+     * liefern genau dieses Format.
+     *
+     * direct           → Alexa holt die URL selbst beim Server
+     * userdir/webhook  → MP3 lokal ablegen (nach file_id), Alexa bekommt die lokale URL
+     */
+    private function DeliverAudio(array $response, string $mode, string $apiKey, string $tag, $EchoIDs): bool
+    {
+        $this->SendDebug($tag, 'Antwort: ' . json_encode($response), 0);
+        $fromCache = !empty($response['from_cache']) ? 'ja' : 'nein';
+        $this->LogMessage("UV: Server OK — \"{$response['text']}\" | from_cache=$fromCache", KL_MESSAGE);
+
+        $this->SetValue('LastSpokenText', $response['text']);
+        $this->SetValue('LastAudioURL',   $response['audio_url']);
+
+        // --- direct-Modus: Audio-URL direkt an Alexa ---
+        if ($mode === 'direct') {
+            $this->SendDebug($tag, 'direct → ' . $response['audio_url'], 0);
+            return $this->AnnounceViaDirect($response['audio_url'], $EchoIDs);
+        }
+
+        // --- webhook / userdir: MP3 lokal cachen (nach file_id), dann abspielen ---
+        $fileId    = $response['file_id'];
+        $localFile = $this->GetLocalFilePath($mode, $fileId);
+
+        if (!file_exists($localFile)) {
+            // Datei noch nicht lokal vorhanden → herunterladen
+            $this->SendDebug($tag, "Download (neu): $fileId", 0);
+            $audioData = $this->DownloadAudio($response['audio_url'], $apiKey);
+            if ($audioData === false) {
+                $this->SendDebug($tag, 'FEHLER: Download fehlgeschlagen', 0);
+                $this->LogMessage('UV: Download der Audio-Datei fehlgeschlagen.', KL_ERROR);
+                return false;
+            }
+            $localDir = dirname($localFile);
+            if (!is_dir($localDir)) {
+                mkdir($localDir, 0755, true);
+            }
+            file_put_contents($localFile, $audioData);
+            $this->SendDebug($tag, "Gespeichert: $localFile (" . strlen($audioData) . ' Bytes)', 0);
+            $this->LogMessage("UV: Audio gespeichert — " . strlen($audioData) . " Bytes ($fileId)", KL_MESSAGE);
+        } else {
+            // Datei bereits vorhanden → kein Download nötig
+            $this->SendDebug($tag, "Lokaler Hit: $localFile (kein Download)", 0);
+        }
+
+        if ($mode === 'userdir') {
+            return $this->AnnounceViaUserDir($fileId, $EchoIDs);
+        }
+        return $this->AnnounceViaWebhook($fileId, $EchoIDs);
+    }
+
+    /**
+     * Fordert eine freie Ansage beim Server an (Admin-Endpunkt, API-Key-Auth).
+     *
+     * Der Server synthetisiert synchron — optional LLM, dann ElevenLabs, dann
+     * ffmpeg-Transcode für Alexa. Daher ein deutlich höherer Timeout als bei den
+     * vorgenerierten Phrasen.
+     */
+    private function RequestSay(
+        string $serverURL, string $apiKey,
+        string $characterId, string $text, bool $verbatim
+    ): array|false {
+        $url     = "$serverURL/v1/characters/$characterId/say";
+        $payload = json_encode(
+            ['text' => $text, 'verbatim' => $verbatim],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+        );
+
+        $this->SendDebug('HTTP', "POST $url | $payload", 0);
+
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $payload,
+            CURLOPT_TIMEOUT        => 90,
+            CURLOPT_HTTPHEADER     => [
+                'Authorization: Bearer ' . $apiKey,
+                'Content-Type: application/json',
+            ],
+        ]);
+
+        $body  = curl_exec($ch);
+        $error = curl_error($ch);
+        $code  = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        $this->SendDebug('HTTP', "HTTP $code | " . substr($body ?: '', 0, 300), 0);
+
+        if ($error) {
+            $this->LogMessage("UV: cURL-Fehler: $error", KL_ERROR);
+            return false;
+        }
+        if ($code === 403) {
+            $this->LogMessage('UV: Freie Ansage ist nur für Admin-Konten freigeschaltet (HTTP 403).', KL_ERROR);
+            return false;
+        }
+        if ($code !== 200 && $code !== 201) {
+            $this->LogMessage("UV: Server HTTP $code: " . substr($body ?: '', 0, 200), KL_ERROR);
+            return false;
+        }
+
+        $data = json_decode($body, true);
+        if (!isset($data['audio_url'], $data['file_id'])) {
+            $this->LogMessage('UV: Unerwartetes Server-Antwort-Format.', KL_ERROR);
+            return false;
+        }
+
+        return $data;
+    }
+
+    private function GetSayIndexPath(): string
+    {
+        // Absichtlich eine Ebene über dem Charakter-Ordner: der Index muss auch
+        // Dateien aufräumen können, die unter einem inzwischen geänderten
+        // Charakter angelegt wurden.
+        return IPS_GetKernelDir() . 'media' . DIRECTORY_SEPARATOR
+             . 'ultimate_voice'   . DIRECTORY_SEPARATOR . self::SAY_INDEX_FILENAME;
+    }
+
+    /**
+     * Merkt eine Freitext-Datei zum späteren Aufräumen vor.
+     *
+     * Freitext-Dateien tragen jedes Mal eine neue file_id, wiederholen sich also nie
+     * und würden das Verzeichnis unbegrenzt füllen. Sofort löschen geht aber NICHT:
+     * Alexa holt die MP3 erst ab, nachdem EchoRemote_TextToSpeech() zurückgekehrt ist.
+     * Daher absoluter Pfad plus Zeitstempel — gelöscht wird beim nächsten Aufruf.
+     */
+    private function RememberSayFile(string $mode, string $fileId): void
+    {
+        if ($mode === 'direct') {
+            return; // keine lokale Datei — Alexa holt direkt beim Server
+        }
+
+        $path  = $this->GetSayIndexPath();
+        $index = [];
+        if (file_exists($path)) {
+            $decoded = json_decode(file_get_contents($path), true);
+            if (is_array($decoded)) {
+                $index = $decoded;
+            }
+        }
+        $index[$fileId] = ['t' => time(), 'path' => $this->GetLocalFilePath($mode, $fileId)];
+
+        $dir = dirname($path);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0755, true);
+        }
+        file_put_contents($path, json_encode($index, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+        $this->SendDebug('SayIndex', "Vormerkung: $fileId", 0);
+    }
+
+    /**
+     * Löscht Freitext-Dateien, deren Ansage länger als SAY_RETENTION_SECONDS her ist.
+     * Wird VOR jeder neuen Ansage aufgerufen, damit Alexa Zeit zum Abholen hatte.
+     */
+    private function PruneSayFiles(): void
+    {
+        $path = $this->GetSayIndexPath();
+        if (!file_exists($path)) {
+            return;
+        }
+        $index = json_decode(file_get_contents($path), true);
+        if (!is_array($index)) {
+            return;
+        }
+
+        $cutoff  = time() - self::SAY_RETENTION_SECONDS;
+        $kept    = [];
+        $deleted = 0;
+        foreach ($index as $fileId => $entry) {
+            if ((int)($entry['t'] ?? 0) > $cutoff) {
+                $kept[$fileId] = $entry;
+                continue;
+            }
+            $filePath = (string)($entry['path'] ?? '');
+            if ($filePath !== '' && file_exists($filePath)) {
+                @unlink($filePath);
+                $deleted++;
+            }
+        }
+
+        if (count($kept) !== count($index)) {
+            file_put_contents($path, json_encode($kept, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+            $this->SendDebug('SayIndex', "Aufgeräumt: $deleted Datei(en) entfernt", 0);
+        }
     }
 
     private function AnnounceViaUserDir(string $fileId, $echoIDs = null): bool
@@ -797,6 +1127,13 @@ class UltimateVoiceDevice extends IPSModule
         // user/-Verzeichnis: alle uv_*.mp3 löschen
         foreach (glob($userDir . 'uv_*.mp3') ?: [] as $file) {
             unlink($file);
+        }
+
+        // Freitext-Index mitleeren — seine Dateien sind oben schon gelöscht
+        $sayIndex = $this->GetSayIndexPath();
+        if (file_exists($sayIndex)) {
+            unlink($sayIndex);
+            $this->SendDebug('ClearCache', 'Freitext-Index entfernt', 0);
         }
 
         $this->SendDebug('ClearCache', "Geleert — $deleted Dateien gelöscht", 0);

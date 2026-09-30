@@ -62,6 +62,41 @@ UVD_Speak(12345, "washer_done");
 UVD_Speak(12345, "battery_low");
 ```
 
+### Freier Text (freie Ansage)
+
+Neben den vorgenerierten Event-Phrasen kann das Modul einen **beliebigen Text** in der
+Stimme des Charakters sprechen — mit dessen Stimm-Einstellungen, wie bei allen anderen
+Ansagen auch.
+
+```php
+// Wörtlich sprechen — der Text wird genau so ausgegeben
+UVD_Say(12345, "Die Handwerker kommen morgen um halb acht.");
+
+// Audio-Tags für Betonung dürfen im Text stehen
+UVD_Say(12345, "[cheerfully] Das Paket ist endlich da!");
+
+// Das LLM formuliert erst im Stil des Charakters um
+UVD_SayStyled(12345, "Die Handwerker kommen morgen um halb acht.");
+
+// Gleichzeitig auf mehreren Echo-Geräten
+UVD_SayMulti(12345, "Das Essen ist fertig!", [34274, 45302]);
+UVD_SayStyledMulti(12345, "Das Essen ist fertig!", [34274, 45302]);
+```
+
+Zum Ausprobieren gibt es im Konfigurations-Dialog das Feld **Freie Ansage** mit zwei
+Knöpfen für beide Varianten.
+
+Drei Unterschiede zu `UVD_Speak()`:
+
+- **Nur für Admin-Konten.** Der Server antwortet auf Kunden-API-Keys mit HTTP 403.
+- **Kein Cache.** Jeder Text wird neu synthetisiert und kostet Sprachsynthese-Kontingent,
+  auch bei gleichem Wortlaut. Der Aufruf dauert deshalb einige Sekunden.
+- **Lokale Dateien werden aufgeräumt.** Freitext-MP3s wiederholen sich nie, deshalb löscht
+  das Modul sie zehn Minuten nach der Ansage von selbst — nicht sofort, weil Alexa die
+  Datei erst abholt, nachdem der Aufruf zurückgekehrt ist.
+
+---
+
 ### Verfügbare Events
 
 | Event | Bedeutung |
