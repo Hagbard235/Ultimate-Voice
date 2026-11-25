@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . "/PhraseVariation.php";
 
 /**
  * Ultimate Voice — IP-Symcon Device Module
@@ -20,6 +21,8 @@
  */
 class UltimateVoiceDevice extends IPSModule
 {
+    private bool $notificationChime = false;
+
     private const INDEX_FILENAME = 'uv_index.json';
 
     // Freitext-Ansagen: Index der lokal abgelegten MP3s + wie lange sie liegen bleiben
@@ -36,6 +39,8 @@ class UltimateVoiceDevice extends IPSModule
         $this->RegisterPropertyString('DeliveryMode',  'userdir');
         $this->RegisterPropertyInteger('EchoRemoteID', 0);
 
+        $this->RegisterAttributeInteger('NotificationChimeIndex', -1);
+        $this->RegisterAttributeString('RecentEventPhrases', '{}');
         $this->RegisterVariableString('LastSpokenText', 'Letzter Text', '', 0);
         $this->RegisterVariableString('LastAudioURL',   'Letzte Audio-URL', '', 0);
     }
@@ -395,6 +400,32 @@ class UltimateVoiceDevice extends IPSModule
      * Aufruf: UVD_SpeakMulti($id, 'doorbell', '', [34274, 45302, 59264, 57384]);
      *         UVD_SpeakMulti($id, 'motion_detected', 'EG', [34274, 45302]);
      */
+    /** Notification-only entry point; the flag is scoped to this invocation. */
+    public function SpeakNotificationMulti(string $EventType, string $Room, array $EchoIDs): bool
+    {
+        $this->notificationChime = true;
+        try {
+            return $this->SpeakMulti($EventType, $Room, $EchoIDs);
+        } finally {
+            $this->notificationChime = false;
+        }
+    }
+
+    /** Content is an XML-escaped text or trusted SSML fragment, without speak tags. */
+    public function BuildNotificationSSML(string $Content): string
+    {
+        $lock = 'UV.NotificationChime.' . $this->InstanceID;
+        $locked = IPS_SemaphoreEnter($lock, 1000);
+        try {
+            $index = ($this->ReadAttributeInteger('NotificationChimeIndex') + 1) % 3;
+            if ($locked) $this->WriteAttributeInteger('NotificationChimeIndex', $index);
+        } finally {
+            if ($locked) IPS_SemaphoreLeave($lock);
+        }
+        $sound = 'soundbank://soundlibrary/ui/gameshow/amzn_ui_sfx_gameshow_neutral_response_0' . ($index + 1);
+        return '<speak><audio src="' . $sound . '"/><break time="150ms"/>' . $Content . '</speak>';
+    }
+
     public function SpeakMulti(string $EventType, string $Room, $EchoIDs): bool
     {
         if (!is_array($EchoIDs)) {
@@ -425,6 +456,27 @@ class UltimateVoiceDevice extends IPSModule
      * Für eigene Echo-Auswahl → UVD_SayMulti($id, 'Text', [34274, 45302]);
      * Nur für Admin-Konten — der Server lehnt Kunden-API-Keys mit HTTP 403 ab.
      */
+    /** Prepare a verbatim character announcement without playing it on any Echo. */
+    public function PrepareText(string $Text): string
+    {
+        $text = trim($Text);
+        if ($text === '' || mb_strlen($text) > 2000) throw new RuntimeException('Ansagetext leer oder zu lang.');
+        $server = rtrim($this->ReadPropertyString('ServerURL'), '/');
+        $key = $this->ReadPropertyString('APIKey');
+        $response = $this->RequestSay($server, $key, $this->ReadPropertyString('CharacterID'), $text, true);
+        if ($response === false) throw new RuntimeException('Spracherzeugung fehlgeschlagen.');
+        $fileId = (string)$response['file_id'];
+        if (!preg_match('/^[a-zA-Z0-9_-]+$/D', $fileId)) throw new RuntimeException('Ungültige Audio-ID.');
+        $audio = $this->DownloadAudio($response['audio_url'], $key);
+        if ($audio === false || strlen($audio) === 0) throw new RuntimeException('Audio-Download fehlgeschlagen.');
+        $path = $this->GetLocalFilePath('userdir', $fileId);
+        if (file_put_contents($path, $audio, LOCK_EX) !== strlen($audio)) throw new RuntimeException('Audiodatei konnte nicht gespeichert werden.');
+        $this->RememberSayFile('userdir', $fileId);
+        $this->SetValue('LastSpokenText', $response['text'] ?? $text);
+        $this->SetValue('LastAudioURL', $response['audio_url']);
+        return '/user/uv_' . $fileId . '.mp3';
+    }
+
     public function Say(string $Text): bool
     {
         return $this->SayInternal($Text, true, null);
@@ -557,7 +609,21 @@ class UltimateVoiceDevice extends IPSModule
             return false;
         }
 
-        return $this->DeliverAudio($response, $mode, $apiKey, $tag, $EchoIDs);
+        $history = json_decode($this->ReadAttributeString('RecentEventPhrases'), true) ?: [];
+        $historyKey = hash('sha256', $serverURL . '|' . $characterId . '|' . $EventType . '|' . $Room);
+        $recent = $history[$historyKey] ?? [];
+        if (!$force) {
+            $response = UVPhraseVariation::select($response, $recent,
+                fn(int $timeout) => $this->RequestGenerate($serverURL, $apiKey, $characterId,
+                    $EventType, false, $Room, $timeout));
+        }
+        $delivered = $this->DeliverAudio($response, $mode, $apiKey, $tag, $EchoIDs);
+        if ($delivered) {
+            unset($history[$historyKey]);
+            $history[$historyKey] = UVPhraseVariation::remember($recent, $response);
+            $this->WriteAttributeString('RecentEventPhrases', json_encode(array_slice($history, -64, null, true)));
+        }
+        return $delivered;
     }
 
     public function GetWebhookStatus(): string
@@ -998,7 +1064,10 @@ class UltimateVoiceDevice extends IPSModule
             return false;
         }
 
-        $ssml = '<speak><audio src="' . htmlspecialchars($audioURL, ENT_XML1) . '"/></speak>';
+        $content = '<audio src="' . htmlspecialchars($audioURL, ENT_XML1) . '"/>';
+        $ssml = $this->notificationChime
+            ? $this->BuildNotificationSSML($content)
+            : '<speak>' . $content . '</speak>';
 
         if (count($validIds) === 1) {
             // Einzelgerät — klassischer Aufruf
@@ -1020,7 +1089,8 @@ class UltimateVoiceDevice extends IPSModule
         string $serverURL, string $apiKey,
         string $characterId, string $eventType,
         bool $force = false,
-        string $room = ''
+        string $room = '',
+        int $timeout = 60
     ): array|false {
         $params = [];
         if ($force) $params[] = 'force=true';
@@ -1033,7 +1103,7 @@ class UltimateVoiceDevice extends IPSModule
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT        => 60,
+            CURLOPT_TIMEOUT        => $timeout,
             CURLOPT_HTTPHEADER     => [
                 'Authorization: Bearer ' . $apiKey,
             ],
